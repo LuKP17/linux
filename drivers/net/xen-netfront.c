@@ -149,6 +149,8 @@ struct netfront_queue {
 	struct sk_buff *rx_skbs[NET_RX_RING_SIZE];
 	grant_ref_t gref_rx_head;
 	grant_ref_t grant_rx_ref[NET_RX_RING_SIZE];
+	/* Replaces page_pool when recycling grants. */
+	struct page *grant_rx_page[NET_TX_RING_SIZE];
 
 	unsigned int rx_rsp_unconsumed;
 	spinlock_t rx_cons_lock;
@@ -267,7 +269,7 @@ static void xennet_maybe_wake_tx(struct netfront_queue *queue)
 }
 
 
-static struct sk_buff *xennet_alloc_one_rx_buffer(struct netfront_queue *queue)
+static struct sk_buff *xennet_alloc_one_rx_buffer(struct netfront_queue *queue, unsigned short id)
 {
 	struct sk_buff *skb;
 	struct page *page;
@@ -278,8 +280,8 @@ static struct sk_buff *xennet_alloc_one_rx_buffer(struct netfront_queue *queue)
 	if (unlikely(!skb))
 		return NULL;
 
-	page = page_pool_alloc_pages(queue->page_pool,
-				     GFP_ATOMIC | __GFP_NOWARN | __GFP_ZERO);
+	/* Reuse grant page */
+	page = queue->grant_rx_page[id];
 	if (unlikely(!page)) {
 		kfree_skb(skb);
 		return NULL;
@@ -309,34 +311,23 @@ static void xennet_alloc_rx_buffers(struct netfront_queue *queue)
 	     req_prod++) {
 		struct sk_buff *skb;
 		unsigned short id;
-		grant_ref_t ref;
-		struct page *page;
 		struct xen_netif_rx_request *req;
 
-		skb = xennet_alloc_one_rx_buffer(queue);
+		id = xennet_rxidx(req_prod);
+
+		skb = xennet_alloc_one_rx_buffer(queue, id);
 		if (!skb) {
 			err = -ENOMEM;
 			break;
 		}
 
-		id = xennet_rxidx(req_prod);
-
 		BUG_ON(queue->rx_skbs[id]);
 		queue->rx_skbs[id] = skb;
 
-		ref = gnttab_claim_grant_reference(&queue->gref_rx_head);
-		WARN_ON_ONCE(IS_ERR_VALUE((unsigned long)(int)ref));
-		queue->grant_rx_ref[id] = ref;
-
-		page = skb_frag_page(&skb_shinfo(skb)->frags[0]);
-
 		req = RING_GET_REQUEST(&queue->rx, req_prod);
-		gnttab_page_grant_foreign_access_ref_one(ref,
-							 queue->info->xbdev->otherend_id,
-							 page,
-							 0);
 		req->id = id;
-		req->gref = ref;
+		/* Reuse grant ref */
+		req->gref = queue->grant_rx_ref[id];
 	}
 
 	queue->rx.req_prod_pvt = req_prod;
@@ -1063,16 +1054,6 @@ static int xennet_get_responses(struct netfront_queue *queue,
 			goto next;
 		}
 
-		if (!gnttab_end_foreign_access_ref(ref)) {
-			dev_alert(dev,
-				  "Grant still in use by backend domain\n");
-			queue->info->broken = true;
-			dev_alert(dev, "Disabled for further use\n");
-			return -EINVAL;
-		}
-
-		gnttab_release_grant_reference(&queue->gref_rx_head, ref);
-
 		rcu_read_lock();
 		xdp_prog = rcu_dereference(queue->xdp_prog);
 		if (xdp_prog) {
@@ -1177,8 +1158,13 @@ static int xennet_fill_frags(struct netfront_queue *queue,
 			return -ENOENT;
 		}
 
+		/* Memcpy granted page data to new pages to reuse them. */
+		struct page *page = alloc_page(GFP_NOIO);
+		memcpy(pfn_to_kaddr(page_to_pfn(page)) + rx.offset,
+				pfn_to_kaddr(page_to_pfn(skb_frag_page(nfrag))) + rx.offset, rx.status);
+
 		skb_add_rx_frag(skb, skb_shinfo(skb)->nr_frags,
-				skb_frag_page(nfrag),
+				page,
 				rx.offset, rx.status, PAGE_SIZE);
 
 		skb_shinfo(nskb)->nr_frags = 0;
@@ -2038,13 +2024,21 @@ static int xennet_init_queue(struct netfront_queue *queue)
 		err = -ENOMEM;
 		goto exit;
 	}
+	
+	/* A grant for every rx ring slot */
+	if (gnttab_alloc_grant_references(NET_RX_RING_SIZE,
+					  &queue->gref_rx_head) < 0) {
+		pr_alert("can't alloc rx grant refs\n");
+		err = -ENOMEM;
+		goto exit_free_tx;
+	}
 
 	/* Initialise tx_skb_freelist as a free chain containing every entry. */
 	queue->tx_skb_freelist = 0;
 	queue->tx_pend_queue = TX_LINK_NONE;
 	for (i = 0; i < NET_TX_RING_SIZE; i++) {
 		queue->tx_link[i] = i + 1;
-		/* Transform the TX in-use arrays into pools. */
+		/* Transform the TX in-use grants arrays into pools. */
 		page = alloc_page(GFP_NOIO);
 		ref = gnttab_claim_grant_reference(&queue->gref_tx_head);
 		WARN_ON_ONCE(IS_ERR_VALUE((unsigned long)(int)ref));
@@ -2055,18 +2049,17 @@ static int xennet_init_queue(struct netfront_queue *queue)
 	}
 	queue->tx_link[NET_TX_RING_SIZE - 1] = TX_LINK_NONE;
 
-	/* Clear out rx_skbs */
 	for (i = 0; i < NET_RX_RING_SIZE; i++) {
+		/* Clear out rx_skbs */
 		queue->rx_skbs[i] = NULL;
-		queue->grant_rx_ref[i] = INVALID_GRANT_REF;
-	}
-
-	/* A grant for every rx ring slot */
-	if (gnttab_alloc_grant_references(NET_RX_RING_SIZE,
-					  &queue->gref_rx_head) < 0) {
-		pr_alert("can't alloc rx grant refs\n");
-		err = -ENOMEM;
-		goto exit_free_tx;
+		/* Transform the RX in-use grants array into pools. */
+		page = alloc_page(GFP_NOIO);
+		ref = gnttab_claim_grant_reference(&queue->gref_rx_head);
+		WARN_ON_ONCE(IS_ERR_VALUE((unsigned long)(int)ref));
+		gnttab_grant_foreign_access_ref(ref, queue->info->xbdev->otherend_id,
+						pfn_to_gfn(page_to_xen_pfn(page)), 0);
+		queue->grant_rx_ref[i] = ref;
+		queue->grant_rx_page[i] = page;
 	}
 
 	return 0;
