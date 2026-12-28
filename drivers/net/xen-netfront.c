@@ -70,6 +70,10 @@ static bool __read_mostly xennet_trusted = true;
 module_param_named(trusted, xennet_trusted, bool, 0644);
 MODULE_PARM_DESC(trusted, "Is the backend trusted");
 
+static bool __read_mostly xennet_recycle = false;
+module_param_named(recycle, xennet_recycle, bool, 0644);
+MODULE_PARM_DESC(recycle, "Reuse granted pages by copying buffers from/to them");
+
 #define XENNET_TIMEOUT  (5 * HZ)
 
 static const struct ethtool_ops xennet_ethtool_ops;
@@ -179,6 +183,9 @@ struct netfront_info {
 
 	/* Should skbs be bounced into a zeroed buffer? */
 	bool bounce;
+
+	/* Should granted pages be recycled? */
+	bool recycle;
 
 	atomic_t rx_gso_checksum_fixup;
 };
@@ -431,16 +438,17 @@ static bool xennet_tx_buf_gc(struct netfront_queue *queue)
 			queue->tx_link[id] = TX_LINK_NONE;
 			skb = queue->tx_skbs[id];
 			queue->tx_skbs[id] = NULL;
-			if (unlikely(!gnttab_end_foreign_access_ref(
-				queue->grant_tx_ref[id]))) {
-				dev_alert(dev,
-					  "Grant still in use by backend domain\n");
-				goto err;
+			if (!queue->info->recycle) {
+				if (unlikely(!gnttab_end_foreign_access_ref(
+					queue->grant_tx_ref[id]))) {
+					dev_alert(dev, "Grant still in use by backend domain\n");
+					goto err;
+				}
+				gnttab_release_grant_reference(
+					&queue->gref_tx_head, queue->grant_tx_ref[id]);
+				queue->grant_tx_ref[id] = INVALID_GRANT_REF;
+				queue->grant_tx_page[id] = NULL;
 			}
-			gnttab_release_grant_reference(
-				&queue->gref_tx_head, queue->grant_tx_ref[id]);
-			queue->grant_tx_ref[id] = INVALID_GRANT_REF;
-			queue->grant_tx_page[id] = NULL;
 			add_id_to_list(&queue->tx_skb_freelist, queue->tx_link, id);
 			dev_kfree_skb_irq(skb);
 		}
@@ -477,18 +485,39 @@ static void xennet_tx_setup_grant(unsigned long gfn, unsigned int offset,
 	unsigned int id;
 	struct xen_netif_tx_request *tx;
 	grant_ref_t ref;
+	struct page *page;
 	/* convenient aliases */
-	struct page *page = info->page;
 	struct netfront_queue *queue = info->queue;
 	struct sk_buff *skb = info->skb;
 
 	id = get_id_from_list(&queue->tx_skb_freelist, queue->tx_link);
 	tx = RING_GET_REQUEST(&queue->tx, queue->tx.req_prod_pvt++);
-	ref = gnttab_claim_grant_reference(&queue->gref_tx_head);
-	WARN_ON_ONCE(IS_ERR_VALUE((unsigned long)(int)ref));
 
-	gnttab_grant_foreign_access_ref(ref, queue->info->xbdev->otherend_id,
-					gfn, GNTMAP_readonly);
+	if (queue->info->recycle) {
+		if (queue->grant_tx_ref[id] == INVALID_GRANT_REF) {
+			ref = gnttab_claim_grant_reference(&queue->gref_tx_head);
+			WARN_ON_ONCE(IS_ERR_VALUE((unsigned long)(int)ref));
+			/* FIXME no idea how to handle failure to allocate */
+			page = alloc_page(GFP_ATOMIC | __GFP_ZERO);
+			gnttab_grant_foreign_access_ref(ref,
+					queue->info->xbdev->otherend_id,
+					pfn_to_gfn(page_to_xen_pfn(page)),
+					GNTMAP_readonly);
+		} else {
+			ref = queue->grant_tx_ref[id];
+			page = queue->grant_tx_page[id];
+		}
+		memcpy(pfn_to_kaddr(page_to_pfn(page)) + offset,
+				pfn_to_kaddr(page_to_pfn(info->page)) + offset,
+				len);
+	} else {
+		ref = gnttab_claim_grant_reference(&queue->gref_tx_head);
+		WARN_ON_ONCE(IS_ERR_VALUE((unsigned long)(int)ref));
+		page = info->page;
+		gnttab_grant_foreign_access_ref(ref,
+				queue->info->xbdev->otherend_id,
+				gfn, GNTMAP_readonly);
+	}
 
 	queue->tx_skbs[id] = skb;
 	queue->grant_tx_page[id] = page;
@@ -755,11 +784,12 @@ static netdev_tx_t xennet_start_xmit(struct sk_buff *skb, struct net_device *dev
 	/* The first req should be at least ETH_HLEN size or the packet will be
 	 * dropped by netback.
 	 *
-	 * If the backend is not trusted bounce all data to zeroed pages to
-	 * avoid exposing contiguous data on the granted page not belonging to
-	 * the skb.
+	 * If the backend is not trusted and the frontend doesn't recycle
+	 * granted pages, bounce all data to zeroed pages to avoid exposing
+	 * contiguous data on the granted page not belonging to the skb.
 	 */
-	if (np->bounce || unlikely(PAGE_SIZE - offset < ETH_HLEN)) {
+	if ((np->bounce && !np->recycle) ||
+		     unlikely(PAGE_SIZE - offset < ETH_HLEN)) {
 		nskb = bounce_skb(skb);
 		if (!nskb)
 			goto drop;
@@ -2447,6 +2477,9 @@ static int xennet_connect(struct net_device *dev)
 	if (np->bounce)
 		dev_info(&np->xbdev->dev,
 			 "bouncing transmitted data to zeroed pages\n");
+	np->recycle = xennet_recycle;
+	if (np->recycle)
+		pr_info("recycling granted pages\n");
 
 	/* talk_to_netback() sets the correct number of queues */
 	num_queues = dev->real_num_tx_queues;
