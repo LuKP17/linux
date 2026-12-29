@@ -70,6 +70,10 @@ static bool __read_mostly xennet_trusted = true;
 module_param_named(trusted, xennet_trusted, bool, 0644);
 MODULE_PARM_DESC(trusted, "Is the backend trusted");
 
+static bool __read_mostly xennet_fixed_grants = false;
+module_param_named(fixed_grants, xennet_fixed_grants, bool, 0644);
+MODULE_PARM_DESC(fixed_grants, "Allocate fixed grant pages to copy packets to/from");
+
 #define XENNET_TIMEOUT  (5 * HZ)
 
 static const struct ethtool_ops xennet_ethtool_ops;
@@ -179,6 +183,9 @@ struct netfront_info {
 
 	/* Should skbs be bounced into a zeroed buffer? */
 	bool bounce;
+
+	/* Should skbs be bounced into fixed grant pages? */
+	bool fixed_grants;
 
 	atomic_t rx_gso_checksum_fixup;
 };
@@ -2447,6 +2454,9 @@ static int xennet_connect(struct net_device *dev)
 	if (np->bounce)
 		dev_info(&np->xbdev->dev,
 			 "bouncing transmitted data to zeroed pages\n");
+	np->fixed_grants = xennet_fixed_grants;
+	if (np->fixed_grants)
+		pr_info("bouncing packet data to fixed grant pages\n");
 
 	/* talk_to_netback() sets the correct number of queues */
 	num_queues = dev->real_num_tx_queues;
