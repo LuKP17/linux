@@ -447,7 +447,8 @@ static bool xennet_tx_buf_gc(struct netfront_queue *queue)
 			gnttab_release_grant_reference(
 				&queue->gref_tx_head, queue->grant_tx_ref[id]);
 			queue->grant_tx_ref[id] = INVALID_GRANT_REF;
-			queue->grant_tx_page[id] = NULL;
+			if (!queue->info->fixed_grants)
+				queue->grant_tx_page[id] = NULL;
 			add_id_to_list(&queue->tx_skb_freelist, queue->tx_link, id);
 			dev_kfree_skb_irq(skb);
 		}
@@ -484,8 +485,8 @@ static void xennet_tx_setup_grant(unsigned long gfn, unsigned int offset,
 	unsigned int id;
 	struct xen_netif_tx_request *tx;
 	grant_ref_t ref;
+	struct page *page;
 	/* convenient aliases */
-	struct page *page = info->page;
 	struct netfront_queue *queue = info->queue;
 	struct sk_buff *skb = info->skb;
 
@@ -494,8 +495,21 @@ static void xennet_tx_setup_grant(unsigned long gfn, unsigned int offset,
 	ref = gnttab_claim_grant_reference(&queue->gref_tx_head);
 	WARN_ON_ONCE(IS_ERR_VALUE((unsigned long)(int)ref));
 
-	gnttab_grant_foreign_access_ref(ref, queue->info->xbdev->otherend_id,
-					gfn, GNTMAP_readonly);
+	if (queue->info->fixed_grants) {
+		page = queue->grant_tx_page[id];
+		if (!page)
+			page = alloc_page(GFP_ATOMIC | __GFP_ZERO); /* FIXME no idea how to handle failure to allocate */
+		gnttab_grant_foreign_access_ref(ref, queue->info->xbdev->otherend_id,
+						pfn_to_gfn(page_to_xen_pfn(page)),
+						GNTMAP_readonly);
+		memcpy(pfn_to_kaddr(page_to_pfn(page)) + offset,
+				pfn_to_kaddr(page_to_pfn(info->page)) + offset,
+				len);
+	} else {
+		page = info->page;
+		gnttab_grant_foreign_access_ref(ref, queue->info->xbdev->otherend_id,
+						gfn, GNTMAP_readonly);
+	}
 
 	queue->tx_skbs[id] = skb;
 	queue->grant_tx_page[id] = page;
@@ -762,11 +776,11 @@ static netdev_tx_t xennet_start_xmit(struct sk_buff *skb, struct net_device *dev
 	/* The first req should be at least ETH_HLEN size or the packet will be
 	 * dropped by netback.
 	 *
-	 * If the backend is not trusted bounce all data to zeroed pages to
-	 * avoid exposing contiguous data on the granted page not belonging to
-	 * the skb.
+	 * If the backend is not trusted and the frontend doesn't use fixed
+	 * grant pages, bounce all data to zeroed pages to avoid exposing
+	 * contiguous data on the granted page not belonging to the skb.
 	 */
-	if (np->bounce || unlikely(PAGE_SIZE - offset < ETH_HLEN)) {
+	if ((np->bounce && !np->fixed_grants) || unlikely(PAGE_SIZE - offset < ETH_HLEN)) {
 		nskb = bounce_skb(skb);
 		if (!nskb)
 			goto drop;
@@ -1437,15 +1451,22 @@ static void xennet_release_tx_bufs(struct netfront_queue *queue)
 	int i;
 
 	for (i = 0; i < NET_TX_RING_SIZE; i++) {
-		/* Skip over entries which are actually freelist references */
-		if (!queue->tx_skbs[i])
+		/*
+		 * Skip over entries which are actually freelist references,
+		 * taking care of freeing fixed grant pages.
+		 */
+		if (!queue->tx_skbs[i]) {
+			__free_page(queue->grant_tx_page[i]);
 			continue;
+		}
 
 		skb = queue->tx_skbs[i];
 		queue->tx_skbs[i] = NULL;
 		get_page(queue->grant_tx_page[i]);
 		gnttab_end_foreign_access(queue->grant_tx_ref[i],
 					  queue->grant_tx_page[i]);
+		if (queue->info->fixed_grants)
+			__free_page(queue->grant_tx_page[i]);
 		queue->grant_tx_page[i] = NULL;
 		queue->grant_tx_ref[i] = INVALID_GRANT_REF;
 		add_id_to_list(&queue->tx_skb_freelist, queue->tx_link, i);
