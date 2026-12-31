@@ -153,6 +153,8 @@ struct netfront_queue {
 	struct sk_buff *rx_skbs[NET_RX_RING_SIZE];
 	grant_ref_t gref_rx_head;
 	grant_ref_t grant_rx_ref[NET_RX_RING_SIZE];
+	/* Replaces page_pool when using fixed grant pages. */
+	struct page *grant_rx_page[NET_RX_RING_SIZE];
 
 	unsigned int rx_rsp_unconsumed;
 	spinlock_t rx_cons_lock;
@@ -274,7 +276,7 @@ static void xennet_maybe_wake_tx(struct netfront_queue *queue)
 }
 
 
-static struct sk_buff *xennet_alloc_one_rx_buffer(struct netfront_queue *queue)
+static struct sk_buff *xennet_alloc_one_rx_buffer(struct netfront_queue *queue, unsigned short id)
 {
 	struct sk_buff *skb;
 	struct page *page;
@@ -285,14 +287,21 @@ static struct sk_buff *xennet_alloc_one_rx_buffer(struct netfront_queue *queue)
 	if (unlikely(!skb))
 		return NULL;
 
-	page = page_pool_alloc_pages(queue->page_pool,
+	if (queue->info->fixed_pages) {
+		if (!queue->grant_rx_page[id])
+			queue->grant_rx_page[id] = alloc_page(GFP_ATOMIC | __GFP_ZERO); /* FIXME no idea how to handle failure to allocate. */
+		page = queue->grant_rx_page[id];
+	} else {
+		page = page_pool_alloc_pages(queue->page_pool,
 				     GFP_ATOMIC | __GFP_NOWARN | __GFP_ZERO);
+	}
 	if (unlikely(!page)) {
 		kfree_skb(skb);
 		return NULL;
 	}
 	skb_add_rx_frag(skb, 0, page, 0, 0, PAGE_SIZE);
-	skb_mark_for_recycle(skb);
+	if (!queue->info->fixed_grants)
+		skb_mark_for_recycle(skb);
 
 	/* Align ip header to a 16 bytes boundary */
 	skb_reserve(skb, NET_IP_ALIGN);
@@ -320,13 +329,13 @@ static void xennet_alloc_rx_buffers(struct netfront_queue *queue)
 		struct page *page;
 		struct xen_netif_rx_request *req;
 
-		skb = xennet_alloc_one_rx_buffer(queue);
+		id = xennet_rxidx(req_prod);
+
+		skb = xennet_alloc_one_rx_buffer(queue, id);
 		if (!skb) {
 			err = -ENOMEM;
 			break;
 		}
-
-		id = xennet_rxidx(req_prod);
 
 		BUG_ON(queue->rx_skbs[id]);
 		queue->rx_skbs[id] = skb;
@@ -1195,7 +1204,18 @@ static int xennet_fill_frags(struct netfront_queue *queue,
 
 	while ((nskb = __skb_dequeue(list))) {
 		struct xen_netif_rx_response rx;
+		struct page *page;
+
 		skb_frag_t *nfrag = &skb_shinfo(nskb)->frags[0];
+		if (queue->info->fixed_pages) {
+			/* Don't pass fixed grant pages up the network stack. */
+			page = alloc_page(GFP_ATOMIC | __GFP_ZERO);
+			memcpy(pfn_to_kaddr(page_to_pfn(page)) + rx.offset,
+				pfn_to_kaddr(page_to_pfn(skb_frag_page(nfrag))) + rx.offset,
+				rx.status);
+		} else {
+			page = skb_frag_page(nfrag);
+		}
 
 		RING_COPY_RESPONSE(&queue->rx, ++cons, &rx);
 
@@ -1213,7 +1233,7 @@ static int xennet_fill_frags(struct netfront_queue *queue,
 		}
 
 		skb_add_rx_frag(skb, skb_shinfo(skb)->nr_frags,
-				skb_frag_page(nfrag),
+				page,
 				rx.offset, rx.status, PAGE_SIZE);
 
 		skb_shinfo(nskb)->nr_frags = 0;
@@ -1485,12 +1505,11 @@ static void xennet_release_rx_bufs(struct netfront_queue *queue)
 		struct page *page;
 
 		skb = queue->rx_skbs[id];
-		if (!skb)
-			continue;
-
 		ref = queue->grant_rx_ref[id];
-		if (ref == INVALID_GRANT_REF)
+		if (!skb || ref == INVALID_GRANT_REF) {
+			__free_page(queue->grant_rx_page[id]);
 			continue;
+		}
 
 		page = skb_frag_page(&skb_shinfo(skb)->frags[0]);
 
@@ -1500,6 +1519,7 @@ static void xennet_release_rx_bufs(struct netfront_queue *queue)
 		get_page(page);
 		gnttab_end_foreign_access(ref, page);
 		queue->grant_rx_ref[id] = INVALID_GRANT_REF;
+		__free_page(queue->grant_rx_page[id]);
 
 		kfree_skb(skb);
 	}
@@ -2085,6 +2105,7 @@ static int xennet_init_queue(struct netfront_queue *queue)
 	for (i = 0; i < NET_RX_RING_SIZE; i++) {
 		queue->rx_skbs[i] = NULL;
 		queue->grant_rx_ref[i] = INVALID_GRANT_REF;
+		queue->grant_rx_page[i] = NULL;
 	}
 
 	/* A grant for every tx ring slot */
